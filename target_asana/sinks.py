@@ -1,5 +1,6 @@
 """Portfolio-scoped project writes, using native SDK identity and hashes."""
 
+import base64
 import fcntl
 import json
 import os
@@ -7,7 +8,9 @@ import time
 from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
+import requests
 from hotglue_singer_sdk.target_sdk.target import SNAPSHOT_DIR, flow_id
 
 from target_asana.client import AsanaRecordSink
@@ -51,13 +54,28 @@ class ProjectsSink(AsanaRecordSink):
     def journal(self):
         """Persist ambiguous creates and absolute update plans, serialized across runs."""
         path = Path(
-            self.config.get("journal_path")
-            or Path(SNAPSHOT_DIR) / f"asana_{flow_id}.journal.json"
+            self.config.get("journal_path") or Path(SNAPSHOT_DIR) / f"asana_{flow_id}.journal.json"
         )
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             entries = json.loads(path.read_text()) if path.exists() else {}
+            remote_url = None
+            if os.environ.get("JOB_ID") and not self.config.get("journal_path"):
+                # Export runs after Hotglue's normal snapshot upload. Persist the
+                # write-ahead log directly before each Asana mutation instead.
+                remote_url = (
+                    "https://api.hotglue.com/tenant/"
+                    f"{quote(os.environ['ENV_ID'], safe='')}/"
+                    f"{quote(os.environ['TENANT'], safe='')}/snapshots"
+                )
+                headers = {"x-api-key": os.environ["API_KEY"]}
+                response = requests.request(
+                    "GET", remote_url, headers=headers, params={"file": path.name}, timeout=30
+                )
+                response.raise_for_status()
+                data = response.json()["data"]
+                entries = json.loads(base64.b64decode(data)) if data else {}
 
             def save():
                 temporary = path.with_name(path.name + ".new")
@@ -72,6 +90,15 @@ class ProjectsSink(AsanaRecordSink):
                     os.fsync(directory)
                 finally:
                     os.close(directory)
+                if remote_url:
+                    response = requests.request(
+                        "POST",
+                        remote_url,
+                        headers=headers,
+                        files={path.name: (path.name, json.dumps(entries), "application/json")},
+                        timeout=30,
+                    )
+                    response.raise_for_status()
 
             yield entries, save
 

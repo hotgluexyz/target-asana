@@ -34,11 +34,13 @@ do not run independent writers with separate journals. It can contain source IDs
 project/task payloads, so keep its parent directory private. Never delete an unresolved
 journal entry just to retry a create.
 
-Hosted demo jobs must run sequentially. Hotglue persists the snapshot directory across
-jobs, but a failed or killed export requires operator inspection: download the original
-job's journal and reconcile it before any retry. Do not assume an interrupted job's
-snapshot changes reached the next job. This is a supervised sandbox demo, not a
-multi-writer production target.
+Hosted demo jobs must run sequentially. With `JOB_ID` set and no `journal_path`
+override, the target reads and writes its journal through Hotglue's tenant snapshot
+API before each Asana mutation. The normal ETL snapshot upload happens before export,
+so placing a local file in that directory alone would lose interrupted-write recovery.
+The runtime must provide `API_KEY`, `ENV_ID`, `TENANT` and `FLOW`; snapshot API failures
+block Asana writes. An uncertain template POST still requires operator reconciliation.
+This is a supervised sandbox demo, not a multi-writer production target.
 
 ## Required record
 

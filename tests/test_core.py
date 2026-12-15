@@ -1,5 +1,6 @@
 """Exercise real Singer ingestion and SDK bookmarks against an in-memory Asana."""
 
+import base64
 import json
 from copy import deepcopy
 from datetime import date, timedelta
@@ -24,6 +25,10 @@ class Response:
     def json(self):
         return self.data
 
+    def raise_for_status(self):
+        if not self.ok:
+            raise requests.HTTPError(str(self.status_code))
+
 
 class Asana:
     def __init__(self):
@@ -38,8 +43,16 @@ class Asana:
         self.interrupt_task = None
         self.rate_limits = []
         self.requests = []
+        self.remote_journal = None
 
     def request(self, method, url, json=None, params=None, **kwargs):
+        if url.startswith("https://api.hotglue.com/tenant/"):
+            if method == "POST":
+                self.remote_journal = next(iter(kwargs["files"].values()))[1].encode()
+                return Response(None)
+            return Response(
+                base64.b64encode(self.remote_journal).decode() if self.remote_journal else None
+            )
         path = url.split("/api/1.0")[1]
         data = (json or {}).get("data")
         self.requests.append((method, path, deepcopy(data)))
@@ -124,6 +137,8 @@ def run(monkeypatch):
         directory = Path(temporary)
         monkeypatch.setattr(sdk_target, "SNAPSHOT_DIR", str(directory))
         monkeypatch.setattr(sdk_target, "flow_id", "test")
+        monkeypatch.setattr("target_asana.sinks.SNAPSHOT_DIR", str(directory))
+        monkeypatch.setattr("target_asana.sinks.flow_id", "test")
         monkeypatch.setattr(
             sdk_target.SignalListenerThread, "run", lambda self: self.shutdown_event.wait()
         )
@@ -132,20 +147,30 @@ def run(monkeypatch):
         monkeypatch.setattr("target_asana.client.time", SimpleNamespace(sleep=lambda seconds: None))
         monkeypatch.setattr("target_asana.sinks.time", SimpleNamespace(sleep=lambda seconds: None))
 
-        def ingest(record, snapshot=None, previous=None, repeat=False):
+        def ingest(record, snapshot=None, previous=None, repeat=False, hosted=False):
             snapshot_path = directory / "projects_test.snapshot.csv"
             if snapshot:
                 snapshot_path.write_text("InputId,RemoteId\n" + snapshot + "\n")
             elif snapshot_path.exists():
                 snapshot_path.unlink()
-            target = TargetAsana(
-                config={
-                    "access_token": "test-only",
-                    "team_gid": "team",
-                    "portfolio_gid": "portfolio",
-                    "journal_path": str(directory / "journal.json"),
-                }
-            )
+            config = {
+                "access_token": "test-only",
+                "team_gid": "team",
+                "portfolio_gid": "portfolio",
+            }
+            if hosted:
+                for name, value in {
+                    "JOB_ID": "test-job",
+                    "ENV_ID": "test-env",
+                    "TENANT": "test-tenant",
+                    "API_KEY": "test-only",
+                }.items():
+                    monkeypatch.setenv(name, value)
+                # Each hosted job starts without the prior process's local files.
+                (directory / "asana_test.journal.json").unlink(missing_ok=True)
+            else:
+                config["journal_path"] = str(directory / "journal.json")
+            target = TargetAsana(config=config)
             target.incremental_target_state_path = str(directory / "previous.json")
             if previous:
                 Path(target.incremental_target_state_path).write_text(json.dumps(previous))
@@ -191,6 +216,17 @@ def record(**changes):
 
 def bookmark(state):
     return state["bookmarks"]["projects"][-1]
+
+
+def test_hosted_lost_create_response_blocks_new_job_without_local_journal(run):
+    api, ingest = run
+    api.lose_create = True
+    first = ingest(record(), hosted=True)
+    assert first["summary"]["projects"]["fail"] == 1
+    second = ingest(record(), hosted=True)
+    assert second["summary"]["projects"]["fail"] == 1
+    assert "Uncertain template POST outcome" in bookmark(second)["error"]
+    assert len(api.projects) == 1
 
 
 def test_create_snapshot_update_and_unchanged(run):
